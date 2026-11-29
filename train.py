@@ -54,6 +54,10 @@ n_head = 12
 n_embd = 768
 dropout = 0.0 # for pretraining 0 is good, for finetuning try 0.1+
 bias = False # do we use bias inside LayerNorm and Linear layers?
+# long-context options (0 / False keeps the original behavior)
+attn_chunk = 0 # >0: chunked causal attention (avoids slow long-sequence backward on old GPUs)
+ce_chunk = 0 # >0: chunked cross-entropy (bounds the fp32 upcast of the logits)
+grad_ckpt = False # checkpoint the attention to save memory at long context
 # adamw optimizer
 learning_rate = 6e-4 # max learning rate
 max_iters = 600000 # total number of training iterations
@@ -69,9 +73,12 @@ min_lr = 6e-5 # minimum learning rate, should be ~= learning_rate/10 per Chinchi
 # DDP settings
 backend = 'nccl' # 'nccl', 'gloo', etc.
 # system
-device = 'cuda' # examples: 'cpu', 'cuda', 'cuda:0', 'cuda:1' etc., or try 'mps' on macbooks
+device = 'cuda:1' # examples: 'cpu', 'cuda', 'cuda:0', 'cuda:1' etc., or try 'mps' on macbooks
 dtype = 'bfloat16' if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else 'float16' # 'float32', 'bfloat16', or 'float16', the latter will auto implement a GradScaler
-compile = True # use PyTorch 2.0 to compile the model to be faster
+compile = False # use PyTorch 2.0 to compile the model to be faster
+# redraw the loss curve (from train.log) after every checkpoint save
+plot_on_checkpoint = False
+plot_script = None
 # -----------------------------------------------------------------------------
 config_keys = [k for k,v in globals().items() if not k.startswith('_') and isinstance(v, (int, float, bool, str))]
 exec(open('configurator.py').read()) # overrides from command line or config file
@@ -145,7 +152,8 @@ if os.path.exists(meta_path):
 
 # model init
 model_args = dict(n_layer=n_layer, n_head=n_head, n_embd=n_embd, block_size=block_size,
-                  bias=bias, vocab_size=None, dropout=dropout) # start with model_args from command line
+                  bias=bias, vocab_size=None, dropout=dropout,
+                  attn_chunk=attn_chunk, ce_chunk=ce_chunk, grad_ckpt=grad_ckpt) # start with model_args from command line
 if init_from == 'scratch':
     # init a new model from scratch
     print("Initializing a new model from scratch")
@@ -178,6 +186,28 @@ elif init_from == 'resume':
     model.load_state_dict(state_dict)
     iter_num = checkpoint['iter_num']
     best_val_loss = checkpoint['best_val_loss']
+elif init_from == 'shakespeare_char':
+    print(f"Initializing from Shakespeare-char weights with expanded vocab: {init_from}")
+    # load the 65-vocab English model, then grow the tied wte/lm_head embedding
+    # to the current dataset's vocab size; keep the first 65 rows (English),
+    # init the rest with the same small normal init as the other weights
+    ckpt_path = os.path.join('out-shakespeare-char', 'ckpt.pt')
+    checkpoint = torch.load(ckpt_path, map_location=device)
+    checkpoint_model_args = checkpoint['model_args']
+    for k in ['n_layer', 'n_head', 'n_embd', 'block_size', 'bias', 'vocab_size']:
+        model_args[k] = checkpoint_model_args[k]
+    model_args['vocab_size'] = meta_vocab_size
+    gptconf = GPTConfig(**model_args)
+    model = GPT(gptconf)
+    state_dict = checkpoint['model']
+    base = checkpoint_model_args['vocab_size']  # 65 English base chars
+    V, d = model.transformer.wte.weight.shape
+    wte0 = state_dict['transformer.wte.weight']
+    new_wte = torch.cat([wte0[:base],
+                          torch.nn.init.normal_(torch.zeros((V - base, d), dtype=wte0.dtype, device=wte0.device), mean=0.0, std=0.02)], dim=0)
+    state_dict['transformer.wte.weight'] = new_wte
+    state_dict['lm_head.weight'] = new_wte
+    model.load_state_dict(state_dict)
 elif init_from.startswith('gpt2'):
     print(f"Initializing from OpenAI GPT-2 weights: {init_from}")
     # initialize from OpenAI GPT-2 weights
@@ -284,6 +314,13 @@ while True:
                 }
                 print(f"saving checkpoint to {out_dir}")
                 torch.save(checkpoint, os.path.join(out_dir, 'ckpt.pt'))
+                # redraw the loss curve so the chart updates with every checkpoint
+                if plot_on_checkpoint:
+                    import subprocess, sys
+                    # flush buffered stdout so the iter/step lines reach train.log
+                    # before the plot subprocess reads it
+                    sys.stdout.flush()
+                    subprocess.run([sys.executable, plot_script], check=False)
     if iter_num == 0 and eval_only:
         break
 

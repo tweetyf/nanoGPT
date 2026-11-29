@@ -14,6 +14,52 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
+
+def chunked_causal_attention(q, k, v, chunk):
+    """Causal self-attention computed in query chunks.
+
+    Mathematically identical to F.scaled_dot_product_attention(..., is_causal=True),
+    but uses cuBLAS matmuls on bounded-size chunks. On older GPUs (e.g. Maxwell
+    sm_52) the fused efficient-attention backward kernel is extremely slow at long
+    sequence lengths and can trip the driver's kernel timeout; chunking keeps every
+    kernel small while preserving the full context window.
+
+    q, k, v: (B, n_head, T, head_dim)
+    """
+    B, nh, T, hs = q.shape
+    out = torch.empty_like(q)
+    scale = 1.0 / math.sqrt(hs)
+    q = q * scale  # scale the small tensor once, not every (chunk x T) score matrix
+    for start in range(0, T, chunk):
+        end = min(start + chunk, T)
+        qc = q[:, :, start:end, :]
+        kc = k[:, :, :end, :]
+        vc = v[:, :, :end, :]
+        att = qc @ kc.transpose(-2, -1)
+        qpos = torch.arange(start, end, device=q.device)
+        kpos = torch.arange(end, device=q.device)
+        mask = kpos[None, :] <= qpos[:, None]
+        att = att.masked_fill(~mask, float('-inf'))
+        att = F.softmax(att, dim=-1)
+        out[:, :, start:end, :] = att @ vc
+    return out
+
+
+def chunked_cross_entropy(logits, targets, chunk_size, ignore_index=-1):
+    """Cross-entropy over token chunks, bounding the fp32 upcast of the logits."""
+    B, T, V = logits.shape
+    logits_flat = logits.view(-1, V)
+    targets_flat = targets.view(-1)
+    total = 0.0
+    n = logits_flat.size(0)
+    for start in range(0, n, chunk_size):
+        end = min(start + chunk_size, n)
+        total = total + F.cross_entropy(logits_flat[start:end], targets_flat[start:end],
+                                        ignore_index=ignore_index, reduction='sum')
+    denom = (targets_flat != ignore_index).sum().clamp(min=1)
+    return total / denom
+
 
 class LayerNorm(nn.Module):
     """ LayerNorm but with an optional bias. PyTorch doesn't support simply bias=False """
@@ -41,6 +87,9 @@ class CausalSelfAttention(nn.Module):
         self.n_head = config.n_head
         self.n_embd = config.n_embd
         self.dropout = config.dropout
+        # long-context options (0 / False keeps the original path)
+        self.attn_chunk = getattr(config, 'attn_chunk', 0)
+        self.grad_ckpt = getattr(config, 'grad_ckpt', False)
         # flash attention make GPU go brrrrr but support is only in PyTorch >= 2.0
         self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention')
         if not self.flash:
@@ -50,6 +99,12 @@ class CausalSelfAttention(nn.Module):
                                         .view(1, 1, config.block_size, config.block_size))
 
     def forward(self, x):
+        if self.grad_ckpt and self.training and x.requires_grad:
+            # recompute the attention in the backward: keeps long-context memory bounded
+            return checkpoint(self._forward_impl, x, use_reentrant=False)
+        return self._forward_impl(x)
+
+    def _forward_impl(self, x):
         B, T, C = x.size() # batch size, sequence length, embedding dimensionality (n_embd)
 
         # calculate query, key, values for all heads in batch and move head forward to be the batch dim
@@ -59,7 +114,11 @@ class CausalSelfAttention(nn.Module):
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
 
         # causal self-attention; Self-attend: (B, nh, T, hs) x (B, nh, hs, T) -> (B, nh, T, T)
-        if self.flash:
+        if self.attn_chunk > 0:
+            # chunked matmul attention: avoids the very slow long-sequence backward
+            # kernel of the fused efficient-attention backend on older GPUs
+            y = chunked_causal_attention(q, k, v, self.attn_chunk)
+        elif self.flash:
             # efficient attention using Flash Attention CUDA kernels
             y = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=self.dropout if self.training else 0, is_causal=True)
         else:
@@ -114,6 +173,10 @@ class GPTConfig:
     n_embd: int = 768
     dropout: float = 0.0
     bias: bool = True # True: bias in Linears and LayerNorms, like GPT-2. False: a bit better and faster
+    # long-context support (defaults keep the original behavior)
+    attn_chunk: int = 0      # >0: compute causal attention in query chunks of this size
+    ce_chunk: int = 0        # >0: compute cross-entropy in token chunks of this size
+    grad_ckpt: bool = False  # checkpoint the attention (recompute in backward, saves memory)
 
 class GPT(nn.Module):
 
@@ -184,7 +247,10 @@ class GPT(nn.Module):
         if targets is not None:
             # if we are given some desired targets also calculate the loss
             logits = self.lm_head(x)
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
+            if self.config.ce_chunk > 0:
+                loss = chunked_cross_entropy(logits, targets, self.config.ce_chunk)
+            else:
+                loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
         else:
             # inference-time mini-optimization: only forward the lm_head on the very last position
             logits = self.lm_head(x[:, [-1], :]) # note: using list [-1] to preserve the time dim
