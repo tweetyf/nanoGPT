@@ -6,7 +6,7 @@ import pickle
 from contextlib import nullcontext
 import torch
 import tiktoken
-from model import GPTConfig, GPT
+# model import is per-branch below: llama checkpoints are detected from model_args
 
 # -----------------------------------------------------------------------------
 init_from = 'resume' # either 'resume' (from an out_dir) or a gpt2 variant (e.g. 'gpt2-xl')
@@ -36,6 +36,11 @@ if init_from == 'resume':
     # init from a model saved in a specific directory
     ckpt_path = os.path.join(out_dir, 'ckpt.pt')
     checkpoint = torch.load(ckpt_path, map_location=device)
+    # llama-style checkpoints carry rope_theta in model_args -> import that arch
+    if 'rope_theta' in checkpoint['model_args']:
+        from model_llama import GPTConfig, GPT
+    else:
+        from model import GPTConfig, GPT
     gptconf = GPTConfig(**checkpoint['model_args'])
     model = GPT(gptconf)
     state_dict = checkpoint['model']
@@ -46,6 +51,7 @@ if init_from == 'resume':
     model.load_state_dict(state_dict)
 elif init_from.startswith('gpt2'):
     # init from a given GPT-2 model
+    from model import GPTConfig, GPT
     model = GPT.from_pretrained(init_from, dict(dropout=0.0))
 
 model.eval()

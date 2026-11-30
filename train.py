@@ -27,7 +27,7 @@ import torch
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.distributed import init_process_group, destroy_process_group
 
-from model import GPTConfig, GPT
+# model import is deferred below the config block, so `arch` can select the module
 
 # -----------------------------------------------------------------------------
 # default config values designed to train a gpt2 (124M) on OpenWebText
@@ -38,6 +38,7 @@ log_interval = 1
 eval_iters = 200
 eval_only = False # if True, script exits right after the first eval
 always_save_checkpoint = True # if True, always save a checkpoint after each eval
+save_interval = 0 # if > 0, also save every N iters (decouples ckpt writes from evals on fast GPUs)
 init_from = 'scratch' # 'scratch' or 'resume' or 'gpt2*'
 # wandb logging
 wandb_log = False # disabled by default
@@ -58,6 +59,9 @@ bias = False # do we use bias inside LayerNorm and Linear layers?
 attn_chunk = 0 # >0: chunked causal attention (avoids slow long-sequence backward on old GPUs)
 ce_chunk = 0 # >0: chunked cross-entropy (bounds the fp32 upcast of the logits)
 grad_ckpt = False # checkpoint the attention to save memory at long context
+arch = 'gpt2' # 'gpt2' (model.py) or 'llama' (model_llama.py: RoPE + RMSNorm + SwiGLU)
+rope_theta = 10000.0 # RoPE base frequency, arch='llama' only; keep the default for checkpoint compat
+block_ckpt = False # arch='llama' only: checkpoint whole blocks (fits long context on small cards)
 # adamw optimizer
 learning_rate = 6e-4 # max learning rate
 max_iters = 600000 # total number of training iterations
@@ -84,6 +88,14 @@ config_keys = [k for k,v in globals().items() if not k.startswith('_') and isins
 exec(open('configurator.py').read()) # overrides from command line or config file
 config = {k: globals()[k] for k in config_keys} # will be useful for logging
 # -----------------------------------------------------------------------------
+
+# model import (after the config, so a config file can select the architecture)
+if arch == 'llama':
+    from model_llama import GPTConfig, GPT # RoPE + RMSNorm + SwiGLU
+elif arch == 'gpt2':
+    from model import GPTConfig, GPT
+else:
+    raise ValueError(f"unknown arch {arch!r}, expected 'gpt2' or 'llama'")
 
 # various inits, derived attributes, I/O setup
 ddp = int(os.environ.get('RANK', -1)) != -1 # is this a ddp run?
@@ -154,6 +166,9 @@ if os.path.exists(meta_path):
 model_args = dict(n_layer=n_layer, n_head=n_head, n_embd=n_embd, block_size=block_size,
                   bias=bias, vocab_size=None, dropout=dropout,
                   attn_chunk=attn_chunk, ce_chunk=ce_chunk, grad_ckpt=grad_ckpt) # start with model_args from command line
+if arch == 'llama':
+    model_args['rope_theta'] = rope_theta # also saved in ckpt; sample.py uses it to pick the arch
+    model_args['block_ckpt'] = block_ckpt # gpt2 GPTConfig does not know this key
 if init_from == 'scratch':
     # init a new model from scratch
     print("Initializing a new model from scratch")
@@ -281,6 +296,8 @@ X, Y = get_batch('train') # fetch the very first batch
 t0 = time.time()
 local_iter_num = 0 # number of iterations in the lifetime of this process
 raw_model = model.module if ddp else model # unwrap DDP container if needed
+if hasattr(raw_model, '_orig_mod'):
+    raw_model = raw_model._orig_mod # unwrap torch.compile too, so ckpt keys stay clean
 running_mfu = -1.0
 while True:
 
@@ -301,26 +318,31 @@ while True:
                 "lr": lr,
                 "mfu": running_mfu*100, # convert to percentage
             })
-        if losses['val'] < best_val_loss or always_save_checkpoint:
+        # save on improvement (so ckpt.pt is always the best model), on every eval
+        # (always_save_checkpoint), or on a fixed cadence (save_interval)
+        should_save = (losses['val'] < best_val_loss or always_save_checkpoint
+                       or (save_interval > 0 and iter_num % save_interval == 0))
+        if losses['val'] < best_val_loss:
             best_val_loss = losses['val']
-            if iter_num > 0:
-                checkpoint = {
-                    'model': raw_model.state_dict(),
-                    'optimizer': optimizer.state_dict(),
-                    'model_args': model_args,
-                    'iter_num': iter_num,
-                    'best_val_loss': best_val_loss,
-                    'config': config,
-                }
-                print(f"saving checkpoint to {out_dir}")
-                torch.save(checkpoint, os.path.join(out_dir, 'ckpt.pt'))
-                # redraw the loss curve so the chart updates with every checkpoint
-                if plot_on_checkpoint:
-                    import subprocess, sys
-                    # flush buffered stdout so the iter/step lines reach train.log
-                    # before the plot subprocess reads it
-                    sys.stdout.flush()
-                    subprocess.run([sys.executable, plot_script], check=False)
+        if should_save and iter_num > 0:
+            checkpoint = {
+                'model': raw_model.state_dict(),
+                'optimizer': optimizer.state_dict(),
+                'model_args': model_args,
+                'iter_num': iter_num,
+                'best_val_loss': best_val_loss,
+                'config': config,
+            }
+            print(f"saving checkpoint to {out_dir}")
+            torch.save(checkpoint, os.path.join(out_dir, 'ckpt.pt'))
+        # redraw the loss curve after every eval; the chart is built from train.log,
+        # so it keeps updating even when no checkpoint is written
+        if plot_on_checkpoint:
+            import subprocess, sys
+            # flush buffered stdout so the iter/step lines reach train.log
+            # before the plot subprocess reads it
+            sys.stdout.flush()
+            subprocess.run([sys.executable, plot_script], check=False)
     if iter_num == 0 and eval_only:
         break
 
