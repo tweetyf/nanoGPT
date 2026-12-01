@@ -170,3 +170,5 @@ Establishment labs in/near the class (not or only partially on this community le
 - `doc/smollm-135m-case-study.md` — v1 reference run (600B tokens)
 - `doc/smollm2-135m-case-study.md` — v2 reference run (2.1T tokens)
 - `doc/bench-smollm2-135m-instruct-local.md` — local serving of SmolLM2-135M-Instruct
+- `doc/consumer-hardware-training-landscape.md` — why this class is community-led; what else is
+  still trained on consumer hardware
