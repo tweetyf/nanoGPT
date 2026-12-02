@@ -47,6 +47,11 @@ Establishment labs in/near the class (not or only partially on this community le
 
 - **Falcon-H1-Tiny** family (TII, Jan 2026, 90M–0.6B, parallel Mamba+Transformer hybrid). Claims SOTA
   at each size; key ideas below. <https://huggingface.co/spaces/tiiuae/tiny-h1-blogpost>
+- **OLMicro 275M** (Ai2, Nov 2026) — just above this class, but the first mainstream *research
+  institute* entry in years: a fully open five-size suite (275M–2.7B) with every checkpoint + optimizer
+  state, public data order, and 64k context. On OlmoBaseEval it beats SmolLM2-135M (27.4 vs 18.3) and
+  SmolLM2-360M/Gemma 3 270M at 2–12× less 6ND compute. Case study:
+  `doc/olmicro-275m-case-study.md`.
 - **MobileLLM-R1-140M** (Meta, Sep 2025): on the leaderboard only 24.64 as a *base* model, but its
   R1-style reasoning distillation gives GSM8K ≈16 vs SmolLM2's ≈1.4 — best pure-math model at this size.
   Successor **MobileLLM-R2** released Nov 2026 (reasoning→agents).

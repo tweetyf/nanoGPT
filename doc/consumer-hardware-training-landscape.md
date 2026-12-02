@@ -21,6 +21,13 @@ Mostly true that mainstream labs abandoned sub-400M LMs:
 - **Consequence:** the *competitive* frontier at 90–150M is community-run (Axiomic, MinimaLabs,
   OpenCerebral, BananaMind…) on a community leaderboard.
 
+**Exception worth flagging:** in Nov 2026 **Ai2** (a nonprofit research institute, not a frontier API
+lab) released **Olmicro**, a fully open 275M–2.7B suite with one recipe, all checkpoints + optimizer
+states, public data order, and 64k context. It is research infrastructure, not a product — but it
+shows the sub-400M regime is still scientifically alive at institutions. The 275M was trained on
+32×H100 (~1 day); it beats SmolLM2-135M/360M and Gemma 3 270M on OlmoBaseEval at 2–12× less 6ND
+compute. Details: `doc/olmicro-275m-case-study.md`.
+
 Why it happened:
 
 1. **No revenue at the bottom.** Model value tracks capability; small models are only bought when
@@ -107,3 +114,4 @@ quality), image/video *base* models (SD-class ≈ 10²–10³ H100-months), and 
 - `doc/small-lm-sota-100-150m.md` — SOTA survey of the 100–150M class + recipes + papers
 - `doc/smollm-135m-case-study.md`, `doc/smollm2-135m-case-study.md` — reference runs
 - `doc/bench-smollm2-135m-instruct-local.md` — local capability bench (the quality-floor evidence)
+- `doc/olmicro-275m-case-study.md` — Ai2's fully open 275M–2.7B testbed (Nov 2026)
