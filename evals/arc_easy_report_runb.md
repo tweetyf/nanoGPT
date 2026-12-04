@@ -98,3 +98,8 @@ comparisons as indicative only.)
 ```
 Dataset: `data/arc-easy/{train,validation,test}.parquet` (allenai/ai2_arc, ARC-Easy config).
 Raw results: `evals/arc_easy_results/{split}_{mode}_shots{k}_{summary.json,predictions.jsonl}`.
+
+> **Follow-up (Dec 4):** the Run C continue-pretraining checkpoint was scored with this same harness
+> and compared before/after — see `evals/arc_easy_report_run_c.md` and `evals/arc_debias.py`. Headline:
+> raw ARC accuracy slipped 1–3 pts, but after removing the answer-letter prior the two checkpoints are
+> indistinguishable (−0.25 pts, p = 0.84), i.e. the domain shift cost style, not knowledge.

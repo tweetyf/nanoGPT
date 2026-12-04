@@ -40,6 +40,8 @@ eval_only = False # if True, script exits right after the first eval
 always_save_checkpoint = True # if True, always save a checkpoint after each eval
 save_interval = 0 # if > 0, also save every N iters (decouples ckpt writes from evals on fast GPUs)
 init_from = 'scratch' # 'scratch' or 'resume' or 'gpt2*'
+resume_from = '' # init_from='resume': load this ckpt path instead of out_dir/ckpt.pt (continue-pretraining into a fresh out_dir)
+resume_weights_only = False # init_from='resume': keep weights only -- fresh optimizer, iter_num starts at 0, best_val_loss reset
 # wandb logging
 wandb_log = False # disabled by default
 wandb_project = 'owt'
@@ -179,9 +181,10 @@ if init_from == 'scratch':
     gptconf = GPTConfig(**model_args)
     model = GPT(gptconf)
 elif init_from == 'resume':
-    print(f"Resuming training from {out_dir}")
-    # resume training from a checkpoint.
-    ckpt_path = os.path.join(out_dir, 'ckpt.pt')
+    # resume training from a checkpoint. resume_from allows the source checkpoint to live
+    # in a different out_dir, e.g. continue-pretraining on a new corpus into a fresh dir.
+    ckpt_path = resume_from if resume_from else os.path.join(out_dir, 'ckpt.pt')
+    print(f"Resuming {'weights only' if resume_weights_only else 'training'} from {ckpt_path}")
     checkpoint = torch.load(ckpt_path, map_location=device)
     checkpoint_model_args = checkpoint['model_args']
     # force these config attributes to be equal otherwise we can't even resume training
@@ -199,8 +202,9 @@ elif init_from == 'resume':
         if k.startswith(unwanted_prefix):
             state_dict[k[len(unwanted_prefix):]] = state_dict.pop(k)
     model.load_state_dict(state_dict)
-    iter_num = checkpoint['iter_num']
-    best_val_loss = checkpoint['best_val_loss']
+    if not resume_weights_only:
+        iter_num = checkpoint['iter_num']
+        best_val_loss = checkpoint['best_val_loss']
 elif init_from == 'shakespeare_char':
     print(f"Initializing from Shakespeare-char weights with expanded vocab: {init_from}")
     # load the 65-vocab English model, then grow the tied wte/lm_head embedding
@@ -242,7 +246,7 @@ scaler = torch.cuda.amp.GradScaler(enabled=(dtype == 'float16'))
 
 # optimizer
 optimizer = model.configure_optimizers(weight_decay, learning_rate, (beta1, beta2), device_type)
-if init_from == 'resume':
+if init_from == 'resume' and not resume_weights_only:
     optimizer.load_state_dict(checkpoint['optimizer'])
 checkpoint = None # free up memory
 
